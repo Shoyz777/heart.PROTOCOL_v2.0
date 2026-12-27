@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
@@ -325,11 +325,7 @@
 <body>
   <canvas id="scene" aria-label="Анимация сердца из фраз Я тебя люблю"></canvas>
 
-  <audio id="bgMusic" preload="auto" loop playsinline>
-    <source src="./music.mp3" type="audio/mpeg" />
-    <source src="./Alej_-_Just_Give_Me_One_More_Day_(SkySound7.com)-converted.mp3" type="audio/mpeg" />
-    <source src="./music.mp3.mp3" type="audio/mpeg" />
-  </audio>
+  <audio id="bgMusic" src="./JustGiveMeOneMoreDay.mp3" preload="auto" loop playsinline webkit-playsinline></audio>
 
   <button type="button" id="soundBtn" aria-label="Переключить звук">
     <svg id="iconSoundOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2396,99 +2392,346 @@
       }
 
       /* =========================================================================
-       * УПРАВЛЕНИЕ МУЗЫКОЙ
+       * УПРАВЛЕНИЕ МУЗЫКОЙ (iOS Safari / WebKit + Desktop, HTML5 + Web Audio fallback)
        * ========================================================================= */
       const bgMusic = document.getElementById('bgMusic');
       const soundBtn = document.getElementById('soundBtn');
       const iconSoundOn = document.getElementById('iconSoundOn');
       const iconSoundOff = document.getElementById('iconSoundOff');
-      const audioSources = bgMusic ? Array.from(bgMusic.querySelectorAll('source')) : [];
+
+      const AUDIO_CANDIDATES = [
+        './JustGiveMeOneMoreDay.mp3',
+        './music.mp3'
+      ];
+
+      const isFileProtocol = window.location.protocol === 'file:';
+      let resolvedAudioUrl = AUDIO_CANDIDATES[0];
+      let candidateIndex = 0;
 
       let shouldPlayMusic = false;
       let musicMutedByUser = false;
+      let activeEngine = 'none'; // 'none' | 'html5' | 'webaudio'
+      let html5StallTimer = null;
+
+      // Web Audio API (резервный движок, если iOS заблокирует <audio> или сервер не поддерживает 206 Partial Content)
+      let audioCtx = null;
+      let webAudioBuffer = null;
+      let webAudioSource = null;
+      let webAudioGain = null;
+      let webAudioOffset = 0;
+      let webAudioStartedAt = 0;
+      let webAudioLoading = false;
 
       function updateSoundIcon(isPlaying) {
         iconSoundOn.style.display = isPlaying ? 'block' : 'none';
         iconSoundOff.style.display = isPlaying ? 'none' : 'block';
       }
 
+      function setIosPlaybackSession() {
+        try {
+          if ('audioSession' in navigator) {
+            navigator.audioSession.type = 'playback';
+          }
+        } catch (_) {}
+      }
+
+      function unlockWebAudio() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        try {
+          if (!audioCtx) {
+            audioCtx = new AudioCtx();
+          }
+          if (audioCtx.state !== 'running') {
+            audioCtx.resume().catch(() => {});
+          }
+          const silentBuf = audioCtx.createBuffer(1, 1, 22050);
+          const silentSrc = audioCtx.createBufferSource();
+          silentSrc.buffer = silentBuf;
+          silentSrc.connect(audioCtx.destination);
+          silentSrc.start(0);
+        } catch (_) {}
+      }
+
+      function decodeAudioCompat(ctx, arrayBuffer) {
+        return new Promise((resolve, reject) => {
+          const p = ctx.decodeAudioData(arrayBuffer, resolve, reject);
+          if (p && typeof p.then === 'function') {
+            p.then(resolve).catch(reject);
+          }
+        });
+      }
+
+      // Проверяем рабочий файл заранее, пока печатается интро
+      const resolveAudioUrlPromise = (async () => {
+        if (isFileProtocol) {
+          return resolvedAudioUrl;
+        }
+
+        for (const url of AUDIO_CANDIDATES) {
+          try {
+            let res = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+            if (res.status === 405 || res.status === 501) {
+              res = await fetch(url, {
+                method: 'GET',
+                headers: { Range: 'bytes=0-1' },
+                cache: 'no-cache'
+              });
+            }
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (res.ok && !ct.includes('text/html')) {
+              resolvedAudioUrl = url;
+              if (bgMusic && bgMusic.getAttribute('src') !== url && !isMusicPlaying()) {
+                bgMusic.src = url;
+              }
+              return url;
+            }
+          } catch (_) {}
+        }
+
+        console.error('[audio] Файл JustGiveMeOneMoreDay.mp3 не найден рядом с index.html.');
+        return resolvedAudioUrl;
+      })();
+
+      function isMusicPlaying() {
+        if (activeEngine === 'webaudio') return Boolean(webAudioSource);
+        return Boolean(bgMusic && !bgMusic.paused && !bgMusic.ended);
+      }
+
+      function stopWebAudioNode(saveOffset) {
+        if (!webAudioSource) return;
+        if (saveOffset && audioCtx && webAudioBuffer && webAudioBuffer.duration > 0) {
+          webAudioOffset = (audioCtx.currentTime - webAudioStartedAt) % webAudioBuffer.duration;
+        }
+        try {
+          webAudioSource.onended = null;
+          webAudioSource.stop();
+          webAudioSource.disconnect();
+        } catch (_) {}
+        webAudioSource = null;
+      }
+
+      function playWebAudioBuffer() {
+        if (!audioCtx || !webAudioBuffer || !shouldPlayMusic || musicMutedByUser) return;
+        stopWebAudioNode(false);
+
+        if (audioCtx.state !== 'running') {
+          audioCtx.resume().catch(() => {});
+        }
+
+        if (!webAudioGain) {
+          webAudioGain = audioCtx.createGain();
+          webAudioGain.gain.value = 0.85;
+          webAudioGain.connect(audioCtx.destination);
+        }
+
+        const src = audioCtx.createBufferSource();
+        src.buffer = webAudioBuffer;
+        src.loop = true;
+        src.connect(webAudioGain);
+
+        const offset = webAudioBuffer.duration > 0 ? (webAudioOffset % webAudioBuffer.duration) : 0;
+        webAudioStartedAt = audioCtx.currentTime - offset;
+        src.start(0, offset);
+
+        webAudioSource = src;
+        activeEngine = 'webaudio';
+        updateSoundIcon(true);
+      }
+
+      async function startWebAudioFallback() {
+        if (isFileProtocol || !shouldPlayMusic || musicMutedByUser) return;
+        if (activeEngine === 'webaudio' && webAudioSource) return;
+
+        clearTimeout(html5StallTimer);
+
+        if (!audioCtx) {
+          unlockWebAudio();
+        }
+        if (!audioCtx) return;
+
+        if (webAudioBuffer) {
+          if (bgMusic && !bgMusic.paused) {
+            try { bgMusic.pause(); } catch (_) {}
+          }
+          playWebAudioBuffer();
+          return;
+        }
+
+        if (webAudioLoading) return;
+        webAudioLoading = true;
+
+        try {
+          const url = (await resolveAudioUrlPromise) || resolvedAudioUrl;
+          if (!url) return;
+
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const buf = await res.arrayBuffer();
+          webAudioBuffer = await decodeAudioCompat(audioCtx, buf);
+
+          if (!shouldPlayMusic || musicMutedByUser) return;
+          if (bgMusic && !bgMusic.paused && bgMusic.currentTime > 0.05) return;
+
+          if (bgMusic) {
+            try { bgMusic.pause(); } catch (_) {}
+          }
+          playWebAudioBuffer();
+        } catch (err) {
+          console.warn('[audio] Web Audio fallback не смог запустить трек:', err);
+          updateSoundIcon(false);
+        } finally {
+          webAudioLoading = false;
+        }
+      }
+
+      function pauseMusic(byUser) {
+        clearTimeout(html5StallTimer);
+        if (byUser) {
+          musicMutedByUser = true;
+          shouldPlayMusic = false;
+        }
+        if (bgMusic && !bgMusic.paused) {
+          try { bgMusic.pause(); } catch (_) {}
+        }
+        stopWebAudioNode(true);
+        updateSoundIcon(false);
+      }
+
       function startMusic() {
         if (!bgMusic || musicMutedByUser) return;
         shouldPlayMusic = true;
+
+        setIosPlaybackSession();
+
+        if (isMusicPlaying()) {
+          updateSoundIcon(true);
+          return;
+        }
+
+        if (activeEngine === 'webaudio' && webAudioBuffer) {
+          unlockWebAudio();
+          playWebAudioBuffer();
+          return;
+        }
+
+        if (!bgMusic.getAttribute('src')) {
+          bgMusic.src = resolvedAudioUrl;
+        }
+
         bgMusic.muted = false;
+        bgMusic.loop = true;
         try {
           bgMusic.volume = 0.85;
         } catch (_) {}
 
-        if (bgMusic.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
-          bgMusic.load();
-        }
-
+        // 1. Запускаем HTML5 <audio> синхронно в момент тапа
         const playPromise = bgMusic.play();
+
+        // 2. Параллельно разблокируем Web Audio контекст на случай, если сервер/iOS не даст играть <audio>
+        unlockWebAudio();
+
+        clearTimeout(html5StallTimer);
+        html5StallTimer = setTimeout(() => {
+          if (
+            shouldPlayMusic &&
+            !musicMutedByUser &&
+            activeEngine !== 'webaudio' &&
+            (bgMusic.error || bgMusic.paused || (bgMusic.readyState < 2 && bgMusic.currentTime < 0.05))
+          ) {
+            startWebAudioFallback();
+          }
+        }, 3800);
+
         if (playPromise !== undefined) {
           playPromise
-            .then(() => updateSoundIcon(true))
+            .then(() => {
+              if (activeEngine === 'webaudio') {
+                try { bgMusic.pause(); } catch (_) {}
+                return;
+              }
+              activeEngine = 'html5';
+              updateSoundIcon(true);
+            })
             .catch((err) => {
-              console.warn('[audio] Не удалось сразу запустить трек:', err);
-              updateSoundIcon(false);
+              console.warn('[audio] HTML5 <audio> не запустился, переключаюсь на Web Audio:', err);
+              startWebAudioFallback();
             });
         } else {
+          activeEngine = 'html5';
           updateSoundIcon(!bgMusic.paused);
         }
       }
 
       if (bgMusic) {
-        bgMusic.addEventListener('playing', () => updateSoundIcon(true));
-        bgMusic.addEventListener('pause', () => updateSoundIcon(false));
-        bgMusic.addEventListener('canplay', () => {
-          if (shouldPlayMusic && !musicMutedByUser && bgMusic.paused) {
-            startMusic();
+        bgMusic.addEventListener('playing', () => {
+          if (activeEngine !== 'webaudio') {
+            activeEngine = 'html5';
+            updateSoundIcon(true);
           }
         });
 
-        const lastSource = audioSources[audioSources.length - 1];
-        if (lastSource) {
-          lastSource.addEventListener('error', () => {
-            console.error(
-              '[audio] Музыка не найдена. Положи рядом с index.html файл music.mp3 или исходный mp3.'
-            );
-          });
-        }
+        bgMusic.addEventListener('timeupdate', () => {
+          if (bgMusic.currentTime > 0.05) {
+            clearTimeout(html5StallTimer);
+          }
+        });
+
+        bgMusic.addEventListener('pause', () => {
+          if (activeEngine !== 'webaudio') {
+            updateSoundIcon(false);
+          }
+        });
+
+        bgMusic.addEventListener('error', () => {
+          if (candidateIndex + 1 < AUDIO_CANDIDATES.length) {
+            candidateIndex++;
+            resolvedAudioUrl = AUDIO_CANDIDATES[candidateIndex];
+            bgMusic.src = resolvedAudioUrl;
+            if (shouldPlayMusic && !musicMutedByUser) {
+              bgMusic.play().catch(() => startWebAudioFallback());
+            }
+            return;
+          }
+          if (shouldPlayMusic && !musicMutedByUser && activeEngine !== 'webaudio') {
+            startWebAudioFallback();
+          }
+        });
       }
 
       soundBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (!bgMusic) return;
 
-        if (bgMusic.paused) {
+        if (isMusicPlaying()) {
+          pauseMusic(true);
+        } else {
           musicMutedByUser = false;
           startMusic();
-        } else {
-          musicMutedByUser = true;
-          shouldPlayMusic = false;
-          bgMusic.pause();
-          updateSoundIcon(false);
         }
       });
 
-      document.addEventListener('pointerdown', (e) => {
+      function resumeOnUserGesture(e) {
         if (e.target.closest('#soundBtn')) return;
-        if (introStarted && shouldPlayMusic && !musicMutedByUser && bgMusic && bgMusic.paused) {
+        if (introStarted && shouldPlayMusic && !musicMutedByUser && !isMusicPlaying() && !webAudioLoading) {
           startMusic();
         }
-      }, { passive: true });
+      }
+
+      document.addEventListener('click', resumeOnUserGesture);
+      document.addEventListener('touchend', resumeOnUserGesture, { passive: true });
 
       document.addEventListener('visibilitychange', () => {
-        if (!bgMusic || !introStarted) return;
+        if (!introStarted) return;
         if (document.hidden) {
-          bgMusic.pause();
+          pauseMusic(false);
         } else if (shouldPlayMusic && !musicMutedByUser) {
           startMusic();
         }
       });
 
       window.addEventListener('pagehide', () => {
-        if (bgMusic) bgMusic.pause();
+        pauseMusic(false);
       });
 
       /* =========================================================================
